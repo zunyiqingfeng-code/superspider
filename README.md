@@ -30,6 +30,31 @@ SuperSpider is a **multi-language web crawler framework** that ships four produc
 
 ---
 
+## ⚡ 60-Second Python Crawl
+
+SuperSpider is easiest to try through PySpider: start with a tiny script, then turn on AI extraction, browser rendering, proxies, checkpoints, and distributed workers as your project grows.
+
+```python
+from pyspider.core.spider import Spider
+
+spider = (
+    Spider("showcase", thread_count=4, rate_limit=2, max_depth=1)
+    .set_start_urls("https://example.com")
+    .enable_auto_follow_links(max_links_per_page=25)
+)
+
+@spider.pipeline
+def collect(page):
+    print(page.response.status_code, page.response.url)
+
+spider.start()
+print(spider.get_runtime_stats())
+```
+
+**Why this matters for new users:** one file is enough for a real same-site crawl, while production controls such as domain allow-lists, retries, deduplication, robots.txt, observability, and AI extractors are already in the framework.
+
+---
+
 ## 🕷️ What Can SuperSpider Do?
 
 ### 🌐 Web Crawling

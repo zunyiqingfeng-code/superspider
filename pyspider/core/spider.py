@@ -7,8 +7,8 @@ This is now the single runtime implementation. Older
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import itertools
 import logging
 import re
@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from .contracts import (
     AutoscaledFrontier,
@@ -114,6 +114,9 @@ class Spider:
         )
         self.pipelines: List[Callable[[Page], None]] = []
         self.middlewares: List[Callable[[Request], Optional[Request]]] = []
+        self.allowed_domains: Set[str] = set()
+        self._auto_follow_links = False
+        self._max_links_per_page = 100
         self.visited_urls: Set[str] = set()
         self._url_hashes: Set[str] = set()
         self._content_hashes: Set[str] = set()
@@ -172,8 +175,60 @@ class Spider:
         self.pipelines.append(func)
         return self
 
+    def pipeline(self, func: Callable[[Page], None]) -> Callable[[Page], None]:
+        """Register a page pipeline with decorator syntax.
+
+        Example:
+            spider = Spider("docs")
+
+            @spider.pipeline
+            def save_title(page):
+                print(page.response.url)
+        """
+        self.add_pipeline(func)
+        return func
+
     def add_middleware(self, func: Callable[[Request], Optional[Request]]) -> "Spider":
         self.middlewares.append(func)
+        return self
+
+    def middleware(
+        self, func: Callable[[Request], Optional[Request]]
+    ) -> Callable[[Request], Optional[Request]]:
+        """Register a request middleware with decorator syntax."""
+        self.add_middleware(func)
+        return func
+
+    def set_allowed_domains(self, *domains: str) -> "Spider":
+        """Restrict queued requests to the supplied host names.
+
+        Values may be plain domains (``example.com``) or full URLs. Subdomains
+        are allowed automatically, so ``docs.example.com`` matches
+        ``example.com``.
+        """
+        normalized = self._normalize_domains(domains)
+        self.allowed_domains = normalized
+        return self
+
+    def enable_auto_follow_links(
+        self,
+        enabled: bool = True,
+        *,
+        allowed_domains: Optional[List[str]] = None,
+        max_links_per_page: int = 100,
+    ) -> "Spider":
+        """Automatically discover and enqueue HTML links after each page fetch.
+
+        This keeps the beginner path short while still being production-safe:
+        callers can cap breadth with ``max_links_per_page`` and keep crawls
+        on-site with ``allowed_domains`` or ``set_allowed_domains``.
+        """
+        if max_links_per_page < 1:
+            raise ValueError("max_links_per_page must be at least 1")
+        self._auto_follow_links = enabled
+        self._max_links_per_page = max_links_per_page
+        if allowed_domains is not None:
+            self.set_allowed_domains(*allowed_domains)
         return self
 
     def set_proxy_pool(self, proxy_pool: ProxyPool) -> "Spider":
@@ -280,6 +335,30 @@ class Spider:
         return self
 
     @staticmethod
+    def _normalize_domains(domains) -> Set[str]:
+        normalized: Set[str] = set()
+        for domain in domains:
+            if isinstance(domain, (list, tuple, set)):
+                normalized.update(Spider._normalize_domains(domain))
+                continue
+            value = str(domain or "").strip().lower()
+            if not value:
+                continue
+            parsed = urlparse(value if "://" in value else f"https://{value}")
+            host = (parsed.hostname or value).strip(".")
+            if host:
+                normalized.add(host)
+        return normalized
+
+    def _is_allowed_domain(self, url: str) -> bool:
+        if not self.allowed_domains:
+            return True
+        host = (urlparse(url).hostname or "").lower().strip(".")
+        return any(
+            host == domain or host.endswith(f".{domain}") for domain in self.allowed_domains
+        )
+
+    @staticmethod
     def _validate_url(url: str) -> bool:
         if not url or not isinstance(url, str):
             return False
@@ -312,6 +391,38 @@ class Spider:
                 return True
             self._url_hashes.add(url_hash)
             return False
+
+    def _discover_links(self, page: Page) -> List[str]:
+        """Extract normalized links from an HTML page for auto-follow crawls."""
+        if not self._auto_follow_links:
+            return []
+
+        response = page.response
+        content_type = str(response.headers.get("Content-Type", ""))
+        text = response.text or ""
+        if "html" not in content_type.lower() and "<a" not in text.lower():
+            return []
+
+        discovered: List[str] = []
+        for href in re.findall(
+            r'<a[^>]+href=["\']([^"\']+)["\']', text, re.IGNORECASE
+        ):
+            absolute = urljoin(response.url, href.split("#", 1)[0]).strip()
+            if not self._validate_url(absolute) or not self._is_allowed_domain(absolute):
+                continue
+            discovered.append(absolute)
+            if len(discovered) >= self._max_links_per_page:
+                break
+        return discovered
+
+    def _enqueue_discovered_links(self, page: Page, parent: Request) -> int:
+        enqueued = 0
+        for url in self._discover_links(page):
+            if self.add_request(
+                Request(url=url, callback=self._parse, depth=parent.depth + 1)
+            ):
+                enqueued += 1
+        return enqueued
 
     def _is_content_duplicate(self, content: bytes) -> bool:
         if not content or not self._enable_content_dedup:
@@ -420,6 +531,10 @@ class Spider:
                 if req.callback:
                     req.callback(page)
 
+                discovered_count = self._enqueue_discovered_links(page, req)
+                if discovered_count:
+                    logger.info("discovered %s links from %s", discovered_count, req.url)
+
                 for pipeline in self.pipelines:
                     pipeline(page)
                     if self.stats:
@@ -486,6 +601,9 @@ class Spider:
 
         logger.info("Spider [%s] started with %s threads", self.name, self.thread_count)
 
+        if self._auto_follow_links and not self.allowed_domains:
+            self.allowed_domains = self._normalize_domains(self.start_urls)
+
         if self._proxy_pool:
             self._proxy_pool.start_health_check()
 
@@ -547,6 +665,8 @@ class Spider:
             if req is None or not req.url or not self._validate_url(req.url):
                 return False
             if req.depth > self.max_depth:
+                return False
+            if not self._is_allowed_domain(req.url):
                 return False
             if self._is_duplicate(req.url):
                 return False
@@ -673,6 +793,8 @@ class Spider:
             "pages_crawled": self._pages_crawled,
             "queue_size": self._frontier_pending_count(),
             "visited_urls": len(self.visited_urls),
+            "allowed_domains": sorted(self.allowed_domains),
+            "auto_follow_links": self._auto_follow_links,
             "content_hashes": len(self._content_hashes),
             "elapsed": f"{elapsed:.2f}s",
             "stats": self.get_stats(),
